@@ -21,6 +21,10 @@
  *   CP_GATEWAY_USER   Gateway API username
  *   CP_GATEWAY_PASS   Gateway API password
  *   CP_TERMINAL_KEY   Integrated Terminal API key
+ *   CP_SURCHARGE      on | off   credit card surcharge (Merchant Surcharge Program)
+ *   CP_SURCHARGE_MERCHID  Surcharge MID — card sales run on this MID while surcharging is on
+ *   CP_SURCHARGE_RATE     Rate in % shown to cashiers/customers and used in Demo mode.
+ *                         The REAL rate is set on the MID by CardPointe; the gateway adds it.
  *   POS_API_KEY       (strongly recommended) shared secret every register must send
  *
  * Requires Node 18+ (built-in fetch) and the `pg` package your server already uses.
@@ -31,6 +35,7 @@ const express = require('express');
 const ENV_MAP = {
   mode: 'CP_MODE', merchid: 'CP_MERCHID', site: 'CP_SITE', terminalSite: 'CP_TERMINAL_SITE',
   gatewayUser: 'CP_GATEWAY_USER', gatewayPass: 'CP_GATEWAY_PASS', terminalKey: 'CP_TERMINAL_KEY',
+  surcharge: 'CP_SURCHARGE', surchargeMerchid: 'CP_SURCHARGE_MERCHID', surchargeRate: 'CP_SURCHARGE_RATE',
 };
 const SECRET_KEYS = ['gatewayUser', 'gatewayPass', 'terminalKey'];
 const AUTH_TIMEOUT_MS = 150000;   // customer has up to ~2.5 minutes to present a card
@@ -58,6 +63,9 @@ module.exports = function mountCardPointe(app, pool) {
       hsn TEXT, register TEXT, cashier TEXT,
       amount_cents INTEGER, authcode TEXT, account TEXT,
       respcode TEXT, resptext TEXT, raw JSONB)`);
+    // Surcharge support: which MID ran the charge (refunds must use the same MID) and the surcharge added
+    await pool.query('ALTER TABLE cp_transactions ADD COLUMN IF NOT EXISTS merchid TEXT');
+    await pool.query('ALTER TABLE cp_transactions ADD COLUMN IF NOT EXISTS fee_cents INTEGER');
     await pool.query('CREATE INDEX IF NOT EXISTS cp_transactions_retref ON cp_transactions(retref)');
     await pool.query('CREATE INDEX IF NOT EXISTS cp_transactions_orderid ON cp_transactions(orderid)');
   })().catch((e) => console.error('[cardpointe] table setup failed:', e.message));
@@ -76,6 +84,12 @@ module.exports = function mountCardPointe(app, pool) {
     }
     c.mode = ['demo', 'test', 'live'].includes((c.mode || '').toLowerCase()) ? c.mode.toLowerCase() : 'demo';
     c.terminalSite = c.terminalSite || c.site;
+    c.surcharge = ['on', 'true', '1', 'yes'].includes(String(c.surcharge || '').toLowerCase());
+    const rate = parseFloat(c.surchargeRate);
+    c.surchargeRate = Number.isFinite(rate) && rate > 0 && rate <= 4 ? rate : 3;
+    // Card sales use the surcharge MID while surcharging is on; refunds always use the sale's own MID
+    c.saleMid = c.surcharge && c.surchargeMerchid ? c.surchargeMerchid : c.merchid;
+    c.mids = [c.merchid, c.surchargeMerchid].filter((m, i, a) => m && a.indexOf(m) === i);
     c.gatewayReady = !!(c.site && c.merchid && c.gatewayUser && c.gatewayPass);
     c.terminalReady = !!(c.terminalSite && c.merchid && c.terminalKey);
     return c;
@@ -126,11 +140,12 @@ module.exports = function mountCardPointe(app, pool) {
   async function insertTx(t) {
     try {
       const r = await pool.query(
-        `INSERT INTO cp_transactions (kind,status,mode,orderid,retref,parent_retref,hsn,register,cashier,amount_cents,authcode,account,respcode,resptext,raw)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+        `INSERT INTO cp_transactions (kind,status,mode,orderid,retref,parent_retref,hsn,register,cashier,amount_cents,authcode,account,respcode,resptext,raw,merchid,fee_cents)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
         [t.kind, t.status, t.mode, t.orderid || null, t.retref || null, t.parent_retref || null, t.hsn || null,
           t.register || null, t.cashier || null, t.amount_cents || null, t.authcode || null, t.account || null,
-          t.respcode || null, t.resptext || null, t.raw ? JSON.stringify(sanitize(t.raw)) : null]);
+          t.respcode || null, t.resptext || null, t.raw ? JSON.stringify(sanitize(t.raw)) : null,
+          t.merchid || null, t.fee_cents == null ? null : t.fee_cents]);
       return r.rows[0].id;
     } catch (e) { console.error('[cardpointe] tx insert failed:', e.message); return null; }
   }
@@ -139,9 +154,10 @@ module.exports = function mountCardPointe(app, pool) {
     try {
       await pool.query(
         `UPDATE cp_transactions SET status=$2, retref=COALESCE($3,retref), authcode=$4, account=$5, respcode=$6,
-           resptext=$7, raw=$8, amount_cents=COALESCE($9,amount_cents), updated_at=now() WHERE id=$1`,
+           resptext=$7, raw=$8, amount_cents=COALESCE($9,amount_cents), fee_cents=COALESCE($10,fee_cents), updated_at=now() WHERE id=$1`,
         [id, t.status, t.retref || null, t.authcode || null, t.account || null, t.respcode || null,
-          t.resptext || null, t.raw ? JSON.stringify(sanitize(t.raw)) : null, t.amount_cents || null]);
+          t.resptext || null, t.raw ? JSON.stringify(sanitize(t.raw)) : null, t.amount_cents || null,
+          t.fee_cents == null ? null : t.fee_cents]);
     } catch (e) { console.error('[cardpointe] tx update failed:', e.message); }
   }
 
@@ -171,44 +187,50 @@ module.exports = function mountCardPointe(app, pool) {
     if (hsn && sessions.get(hsn)) h['X-CardConnect-SessionKey'] = sessions.get(hsn);
     return h;
   };
-  async function termConnect(c, hsn) {
+  async function termConnect(c, hsn, mid) {
     const r = await http('POST', termBase(c) + 'v2/connect',
-      { headers: termHeaders(c), body: { merchantId: c.merchid, hsn, force: true }, timeoutMs: 20000 });
+      { headers: termHeaders(c), body: { merchantId: mid || c.saleMid, hsn, force: true }, timeoutMs: 20000 });
     if (!r.ok) throw terminalError(r, 'connect');
     const key = (r.headers.get('x-cardconnect-sessionkey') || '').split(';')[0].trim();
     if (!key) throw new Error('The terminal connected but CardPointe returned no session key.');
     sessions.set(hsn, key);
     return key;
   }
-  async function termDisconnect(c, hsn) {
+  async function termDisconnect(c, hsn, mid) {
     if (!sessions.has(hsn)) return;
     try {
       await http('POST', termBase(c) + 'v2/disconnect',
-        { headers: termHeaders(c, hsn), body: { merchantId: c.merchid, hsn }, timeoutMs: 10000 });
+        { headers: termHeaders(c, hsn), body: { merchantId: mid || c.saleMid, hsn }, timeoutMs: 10000 });
     } catch (_) { /* best effort */ }
     sessions.delete(hsn);
   }
 
   // Normalise a CardPointe auth response (from authCard or the Gateway)
+  // With surcharging, `amount` in the response INCLUDES the surcharge and fee_amount is the surcharge.
   function normalizeAuth(d, requestedCents) {
     const respstat = d && d.respstat;
     const approvedCents = parseAmountCents(d && d.amount, requestedCents);
+    let feeCents = 0;
+    if (d && d.fee_amount != null && d.fee_amount !== '') feeCents = Math.max(0, toCents(d.fee_amount) || 0);
+    else if (respstat === 'A' && approvedCents > requestedCents) feeCents = approvedCents - requestedCents;
+    const feeType = String((d && d.fee_type) || '');
     return {
       status: respstat === 'A' ? 'approved' : respstat === 'B' ? 'retry' : 'declined',
       retref: d.retref || '', authcode: d.authcode || '', respcode: d.respcode || '',
       resptext: d.resptext || '', account: maskAccount(d), entrymode: d.entrymode || '',
-      approvedCents, raw: d,
+      approvedCents, feeCents, feeType, surchargeWaived: /WAIVED/i.test(feeType), raw: d,
     };
   }
 
   // Outcome unknown (timeout / dropped connection): ask the Gateway what happened.
-  async function recoverByOrderId(c, orderid, cents) {
+  async function recoverByOrderId(c, orderid, cents, mid) {
+    mid = mid || c.saleMid;
     if (!c.gatewayReady) {
       return { status: 'unknown', message: `No answer from the terminal, and the Gateway credentials aren't set, so the result can't be checked automatically. Look up order ${orderid} in the CardPointe portal before re-running the card.` };
     }
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const r = await http('GET', `${gwBase(c)}inquireByOrderid/${encodeURIComponent(orderid)}/${c.merchid}/1`,
+        const r = await http('GET', `${gwBase(c)}inquireByOrderid/${encodeURIComponent(orderid)}/${mid}/1`,
           { headers: { Authorization: gwAuth(c) }, timeoutMs: 15000 });
         if (r.ok) {
           const list = Array.isArray(r.json) ? r.json : (r.json ? [r.json] : []);
@@ -223,7 +245,7 @@ module.exports = function mountCardPointe(app, pool) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const v = await http('POST', gwBase(c) + 'voidByOrderId',
-          { headers: { Authorization: gwAuth(c) }, body: { merchid: c.merchid, orderid }, timeoutMs: 15000 });
+          { headers: { Authorization: gwAuth(c) }, body: { merchid: mid, orderid }, timeoutMs: 15000 });
         if (v.ok) break;
       } catch (_) { /* retry */ }
     }
@@ -231,8 +253,8 @@ module.exports = function mountCardPointe(app, pool) {
   }
 
   // ---------------------------------------------------------------- Gateway helpers
-  async function gwInquire(c, retref) {
-    const r = await http('GET', `${gwBase(c)}inquire/${encodeURIComponent(retref)}/${c.merchid}`,
+  async function gwInquire(c, retref, mid) {
+    const r = await http('GET', `${gwBase(c)}inquire/${encodeURIComponent(retref)}/${mid || c.merchid}`,
       { headers: { Authorization: gwAuth(c) }, timeoutMs: 20000 });
     if (r.status === 401) throw new Error('CardPointe rejected the Gateway username/password.');
     if (!r.ok || !r.json) throw new Error(`Inquire failed (HTTP ${r.status}).`);
@@ -265,6 +287,7 @@ module.exports = function mountCardPointe(app, pool) {
         mode: c.mode, site: c.site, terminalSite: c.terminalSite === c.site ? '' : c.terminalSite, merchid: c.merchid,
         gatewayUserSet: !!c.gatewayUser, gatewayPassSet: !!c.gatewayPass,
         terminalKeySet: !!c.terminalKey, terminalKeyHint: c.terminalKey ? c.terminalKey.slice(-4) : '',
+        surcharge: c.surcharge, surchargeMerchid: c.surchargeMerchid, surchargeRate: c.surchargeRate, saleMid: c.saleMid,
         envLocked: c.envLocked, keyRequired: !!process.env.POS_API_KEY,
         ready: { gateway: c.mode === 'demo' || c.gatewayReady, terminal: c.mode === 'demo' || c.terminalReady },
       },
@@ -275,8 +298,14 @@ module.exports = function mountCardPointe(app, pool) {
     const b = req.body || {};
     const r = await pool.query('SELECT data FROM cp_config WHERE id = 1');
     const data = (r.rows[0] && r.rows[0].data) || {};
-    for (const k of ['site', 'terminalSite', 'merchid']) {
+    for (const k of ['site', 'terminalSite', 'merchid', 'surchargeMerchid']) {
       if (typeof b[k] === 'string') data[k] = b[k].trim();
+    }
+    if (b.surcharge !== undefined) data.surcharge = (b.surcharge === true || b.surcharge === 'on') ? 'on' : 'off';
+    if (b.surchargeRate !== undefined && b.surchargeRate !== '') {
+      const rate = parseFloat(b.surchargeRate);
+      if (!Number.isFinite(rate) || rate <= 0 || rate > 4) return res.status(400).json({ ok: false, message: 'Surcharge rate should be a percent between 0 and 4 (e.g. 3).' });
+      data.surchargeRate = String(rate);
     }
     if (typeof b.mode === 'string') {
       if (!['demo', 'test', 'live'].includes(b.mode)) return res.status(400).json({ ok: false, message: 'Mode must be demo, test or live.' });
@@ -286,12 +315,14 @@ module.exports = function mountCardPointe(app, pool) {
       if (typeof b[k] === 'string' && b[k].trim()) data[k] = b[k].trim();
     }
     if (data.merchid && !/^\d{6,16}$/.test(data.merchid)) return res.status(400).json({ ok: false, message: 'Merchant ID should be digits only.' });
+    if (data.surchargeMerchid && !/^\d{6,16}$/.test(data.surchargeMerchid)) return res.status(400).json({ ok: false, message: 'Surcharge MID should be digits only.' });
+    if (data.surcharge === 'on' && !data.surchargeMerchid && !process.env.CP_SURCHARGE_MERCHID) return res.status(400).json({ ok: false, message: 'Enter the Surcharge MID before turning surcharging on.' });
     if (data.site && !/^[a-z0-9-]+$/i.test(data.site)) return res.status(400).json({ ok: false, message: 'Site should be just the site name (e.g. fts), not a full URL.' });
     if (data.terminalSite && !/^[a-z0-9-]+$/i.test(data.terminalSite)) return res.status(400).json({ ok: false, message: 'Terminal site should be just the site name, not a full URL.' });
     await pool.query(
       `INSERT INTO cp_config (id, data, updated_at) VALUES (1, $1, now())
        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`, [JSON.stringify(data)]);
-    console.log(`[cardpointe] settings updated (mode=${data.mode || 'demo'})`);
+    console.log(`[cardpointe] settings updated (mode=${data.mode || 'demo'}, surcharge=${data.surcharge || 'off'})`);
     res.json({ ok: true });
   });
 
@@ -302,9 +333,9 @@ module.exports = function mountCardPointe(app, pool) {
     if (!c.terminalReady) return res.status(400).json({ ok: false, message: 'Enter the Merchant ID, site and Terminal API key first.' });
     try {
       const r = await http('POST', termBase(c) + 'v2/listTerminals',
-        { headers: termHeaders(c), body: { merchantId: c.merchid }, timeoutMs: 20000 });
+        { headers: termHeaders(c), body: { merchantId: c.saleMid }, timeoutMs: 20000 });
       if (!r.ok) throw terminalError(r, 'listTerminals');
-      res.json({ ok: true, terminals: (r.json && r.json.terminals) || [] });
+      res.json({ ok: true, merchid: c.saleMid, terminals: (r.json && r.json.terminals) || [] });
     } catch (e) { res.status(502).json({ ok: false, message: e.message }); }
   });
 
@@ -317,15 +348,15 @@ module.exports = function mountCardPointe(app, pool) {
     if (busy.has(hsn)) return res.status(409).json({ ok: false, message: 'That terminal is in the middle of a payment.' });
     busy.add(hsn);
     try {
-      await termConnect(c, hsn);
+      await termConnect(c, hsn, c.saleMid);
       await http('POST', termBase(c) + 'v2/display', {
         headers: termHeaders(c, hsn), timeoutMs: 15000,
-        body: { merchantId: c.merchid, hsn, text: 'Green Hills POS connected' },
+        body: { merchantId: c.saleMid, hsn, text: 'Green Hills POS connected' },
       });
-      res.json({ ok: true, message: `Terminal ${hsn} connected — its screen should say "Green Hills POS connected".` });
+      res.json({ ok: true, message: `Terminal ${hsn} connected on MID ${c.saleMid}${c.surcharge ? ' (surcharge MID)' : ''} — its screen should say "Green Hills POS connected".` });
     } catch (e) {
       res.status(502).json({ ok: false, message: e.message });
-    } finally { await termDisconnect(c, hsn); busy.delete(hsn); }
+    } finally { await termDisconnect(c, hsn, c.saleMid); busy.delete(hsn); }
   });
 
   router.post('/terminal/cancel', async (req, res) => {
@@ -335,7 +366,7 @@ module.exports = function mountCardPointe(app, pool) {
     if (!hsn) return res.status(400).json({ ok: false, message: 'No terminal HSN.' });
     try {
       const r = await http('POST', termBase(c) + 'v2/cancel',
-        { headers: termHeaders(c, hsn), body: { merchantId: c.merchid, hsn }, timeoutMs: 15000 });
+        { headers: termHeaders(c, hsn), body: { merchantId: c.saleMid, hsn }, timeoutMs: 15000 });
       if (!r.ok) throw terminalError(r, 'cancel');
       res.json({ ok: true });
     } catch (e) { res.status(502).json({ ok: false, message: e.message }); }
@@ -352,7 +383,8 @@ module.exports = function mountCardPointe(app, pool) {
     if (cents > MAX_CENTS) return res.status(400).json({ ok: false, status: 'error', message: 'Amount is over the $10,000 safety limit.' });
     const orderid = newOrderId();
     const keyed = b.keyed === true;   // phone order: cashier types the card number ON THE TERMINAL (authManual)
-    const base = { kind: keyed ? 'sale-keyed' : 'sale', mode: c.mode, orderid, hsn, register: b.register, cashier: b.cashier, amount_cents: cents };
+    const mid = c.saleMid;
+    const base = { kind: keyed ? 'sale-keyed' : 'sale', mode: c.mode, orderid, hsn, register: b.register, cashier: b.cashier, amount_cents: cents, merchid: mid };
 
     // ---- DEMO: simulated terminal. Amounts ending in .13 decline (to test the decline screen).
     if (c.mode === 'demo') {
@@ -372,8 +404,13 @@ module.exports = function mountCardPointe(app, pool) {
         }
         const retref = String(Math.floor(1e11 + Math.random() * 9e11));
         const authcode = 'DEMO' + String(Math.floor(Math.random() * 99)).padStart(2, '0');
-        await updateTx(id, { status: 'approved', retref, authcode, account: '****1111', resptext: 'Approval' });
-        return res.json({ ok: true, status: 'approved', orderid, mode: 'demo', retref, authcode, account: '****1111', amount: Number(dollars(cents)), resptext: 'Approval', entrymode: keyed ? 'Keyed' : 'EMV Contactless' });
+        // Demo surcharge: amounts ending in .37 act like a DEBIT card (surcharge waived)
+        const debit = cents % 100 === 37;
+        const fee = c.surcharge && !debit ? Math.round(cents * c.surchargeRate / 100) : 0;
+        await updateTx(id, { status: 'approved', retref, authcode, account: '****1111', resptext: 'Approval', amount_cents: cents + fee, fee_cents: fee });
+        return res.json({ ok: true, status: 'approved', orderid, mode: 'demo', retref, authcode, account: debit ? '****0010' : '****1111', amount: Number(dollars(cents + fee)),
+          baseAmount: Number(dollars(cents)), surcharge: Number(dollars(fee)), surchargeWaived: c.surcharge && debit, merchid: mid,
+          resptext: 'Approval', entrymode: keyed ? 'Keyed' : 'EMV Contactless' });
       } finally { busy.delete(key); demoCancel.delete(key); }
     }
 
@@ -385,21 +422,31 @@ module.exports = function mountCardPointe(app, pool) {
     const id = await insertTx({ ...base, status: 'pending' });
     let out;
     try {
-      await termConnect(c, hsn);
+      await termConnect(c, hsn, mid);
       let r = null;
+      // v4 endpoints add the surcharge check + disclosure on the terminal; fall back to older versions if missing
+      const post = async (paths) => {
+        let resp = null;
+        for (const p of paths) {
+          resp = await http('POST', termBase(c) + p, { headers: termHeaders(c, hsn), timeoutMs: AUTH_TIMEOUT_MS, body: authBody });
+          if (resp.status !== 404) return resp;
+        }
+        return resp;
+      };
+      let authBody;
       try {
-        const authBody = {
-          merchantId: c.merchid, hsn, amount: String(cents), orderId: orderid,
+        authBody = {
+          merchantId: mid, hsn, amount: String(cents), orderId: orderid,
           capture: true, includeSignature: false, includeAmountDisplay: true, beep: true,
         };
         if (keyed) {
           // Keyed entry: the terminal prompts for card number, expiry, CVV and billing ZIP
+          // (the billing ZIP is also what CardPointe needs to decide surcharging on a phone order)
           Object.assign(authBody, { includeAVS: true, includeCVV: true });
-          r = await http('POST', termBase(c) + 'v3/authManual', { headers: termHeaders(c, hsn), timeoutMs: AUTH_TIMEOUT_MS, body: authBody });
-          if (r.status === 404) r = await http('POST', termBase(c) + 'v2/authManual', { headers: termHeaders(c, hsn), timeoutMs: AUTH_TIMEOUT_MS, body: authBody });
+          r = await post(c.surcharge ? ['v4/authManual', 'v3/authManual', 'v2/authManual'] : ['v3/authManual', 'v2/authManual']);
         } else {
           Object.assign(authBody, { confirmAmount: true, clearDisplayDelay: 1500 });
-          r = await http('POST', termBase(c) + 'v3/authCard', { headers: termHeaders(c, hsn), timeoutMs: AUTH_TIMEOUT_MS, body: authBody });
+          r = await post(c.surcharge ? ['v4/authCard', 'v3/authCard'] : ['v3/authCard']);
         }
       } catch (netErr) {
         console.warn(`[cardpointe] authCard no response for ${orderid}: ${netErr.message}`);
@@ -407,7 +454,7 @@ module.exports = function mountCardPointe(app, pool) {
       }
       let result;
       if (r === null) {
-        result = await recoverByOrderId(c, orderid, cents);
+        result = await recoverByOrderId(c, orderid, cents, mid);
       } else if (r.ok && r.json) {
         result = normalizeAuth(r.json, cents);
       } else {
@@ -415,39 +462,69 @@ module.exports = function mountCardPointe(app, pool) {
         if (j.authResponse) result = normalizeAuth(j.authResponse, cents);       // timed out AFTER the auth went through
         else if (j.errorCode === 1 || j.errorCode === 8) result = j.errorCode === 8
           ? { status: 'cancelled', message: 'Cancelled on the terminal.' }
-          : await recoverByOrderId(c, orderid, cents);
+          : await recoverByOrderId(c, orderid, cents, mid);
         else if (keyed && (r.status === 404 || r.status === 405)) result = { status: 'error', message: 'Keyed card entry is not available on this terminal or merchant account. Ask CardPointe to enable manual entry (authManual) for your MID and terminal.' };
         else { const e = terminalError(r, keyed ? 'keyed entry' : 'authCard'); result = { status: e.status, message: e.message }; }
       }
 
       // Partial approval (some prepaid/gift cards): never keep it — void and tell the cashier.
       if (result.status === 'approved' && result.approvedCents && result.approvedCents < cents) {
-        try { if (c.gatewayReady) await gwPost(c, 'void', { merchid: c.merchid, retref: result.retref }); } catch (_) { /* logged below */ }
+        try { if (c.gatewayReady) await gwPost(c, 'void', { merchid: mid, retref: result.retref }); } catch (_) { /* logged below */ }
         result = { ...result, status: 'declined', message: `The card only approved $${dollars(result.approvedCents)} of $${dollars(cents)} (partial approval), so it was voided. Use another card or split the payment.` };
       }
 
+      const approved = result.status === 'approved';
+      const fee = approved ? (result.feeCents || 0) : 0;
+      const totalCents = approved ? Math.max(cents + fee, result.approvedCents || 0) : cents;
       await updateTx(id, {
         status: result.status, retref: result.retref, authcode: result.authcode, account: result.account,
         respcode: result.respcode, resptext: result.resptext || result.message, raw: result.raw,
+        amount_cents: approved ? totalCents : null, fee_cents: approved ? fee : null,
       });
       out = {
-        ok: result.status === 'approved', status: result.status, orderid, mode: c.mode,
+        ok: approved, status: result.status, orderid, mode: c.mode, merchid: mid,
         retref: result.retref || '', authcode: result.authcode || '', account: result.account || '',
         respcode: result.respcode || '', resptext: result.resptext || '', message: result.message || '',
-        amount: Number(dollars(cents)), entrymode: result.entrymode || (keyed ? 'Keyed' : ''),
+        amount: Number(dollars(totalCents)), baseAmount: Number(dollars(cents)), surcharge: Number(dollars(fee)),
+        surchargeWaived: !!(c.surcharge && approved && !fee),
+        entrymode: result.entrymode || (keyed ? 'Keyed' : ''),
       };
     } catch (e) {
       await updateTx(id, { status: e.status || 'error', resptext: e.message });
       out = { ok: false, status: e.status || 'error', orderid, message: e.message };
     } finally {
-      await termDisconnect(c, hsn);
+      await termDisconnect(c, hsn, mid);
       busy.delete(hsn);
     }
     res.json(out);
   });
 
   // ---------------------------------------------------------------- VOID / REFUND
-  // Body: { retref, amount (dollars, optional = full), fullAmount (dollars), cashier }
+  // Body: { retref, amount (dollars, optional = full), fullAmount (dollars), merchid (optional), cashier }
+  // CardPointe requires refunds/voids to use the MID the sale ran on, so we find that MID first:
+  // the one the register sent → the one in our audit table → each configured MID in turn.
+  async function findSale(c, retref, hint) {
+    const tried = [];
+    const order = [];
+    if (hint && c.mids.includes(hint)) order.push(hint);
+    try {
+      const r = await pool.query("SELECT merchid FROM cp_transactions WHERE retref=$1 AND merchid IS NOT NULL ORDER BY id LIMIT 1", [retref]);
+      if (r.rows[0] && c.mids.includes(r.rows[0].merchid)) order.push(r.rows[0].merchid);
+    } catch (_) { /* table may predate the merchid column */ }
+    order.push(...c.mids);
+    let lastErr = null;
+    for (const mid of order) {
+      if (tried.includes(mid)) continue;
+      tried.push(mid);
+      try {
+        const inq = await gwInquire(c, retref, mid);
+        if (inq && (inq.voidable || inq.refundable || inq.setlstat) && inq.respstat !== 'C') return { mid, inq };
+      } catch (e) { lastErr = e; if (/username\/password/.test(e.message)) throw e; }
+    }
+    if (lastErr) throw lastErr;
+    throw new Error(`CardPointe couldn't find charge ${retref} under MID ${tried.join(' or ')}.`);
+  }
+
   router.post('/reverse', async (req, res) => {
     const c = await getConfig();
     const b = req.body || {};
@@ -457,35 +534,42 @@ module.exports = function mountCardPointe(app, pool) {
     if (reqCents !== null && (!Number.isFinite(reqCents) || reqCents <= 0)) return res.status(400).json({ ok: false, status: 'error', message: 'Invalid amount.' });
 
     if (c.mode === 'demo') {
-      await insertTx({ kind: 'void', status: 'approved', mode: 'demo', parent_retref: retref, amount_cents: reqCents, cashier: b.cashier, resptext: 'Approval' });
-      return res.json({ ok: true, status: 'approved', kind: 'void', retref: String(Math.floor(1e11 + Math.random() * 9e11)), message: 'Demo — nothing sent to CardPointe.' });
+      await insertTx({ kind: 'void', status: 'approved', mode: 'demo', parent_retref: retref, amount_cents: reqCents, cashier: b.cashier, resptext: 'Approval', merchid: b.merchid || c.saleMid });
+      return res.json({ ok: true, status: 'approved', kind: 'void', retref: String(Math.floor(1e11 + Math.random() * 9e11)), amount: reqCents ? Number(dollars(reqCents)) : (b.fullAmount ? Number(b.fullAmount) : null), message: 'Demo — nothing sent to CardPointe.' });
     }
     if (!c.gatewayReady) return res.status(400).json({ ok: false, status: 'error', message: 'Gateway username/password are not set, so refunds can\'t be sent.' });
 
     try {
-      const inq = await gwInquire(c, retref);
+      const { mid, inq } = await findSale(c, retref, String(b.merchid || '').trim());
       const origCents = parseAmountCents(inq.amount, b.fullAmount ? toCents(b.fullAmount) : null);
       const full = reqCents === null || (origCents && reqCents >= origCents);
       let kind, resp;
       if (inq.voidable === 'Y' && (full || inq.setlstat === 'Authorized')) {
         kind = 'void';
-        resp = await gwPost(c, 'void', full ? { merchid: c.merchid, retref } : { merchid: c.merchid, retref, amount: dollars(reqCents) });
+        resp = await gwPost(c, 'void', full ? { merchid: mid, retref } : { merchid: mid, retref, amount: dollars(reqCents) });
       } else if (inq.refundable === 'Y') {
         kind = 'refund';
-        resp = await gwPost(c, 'refund', full ? { merchid: c.merchid, retref } : { merchid: c.merchid, retref, amount: dollars(reqCents) });
+        resp = await gwPost(c, 'refund', full ? { merchid: mid, retref } : { merchid: mid, retref, amount: dollars(reqCents) });
       } else if (inq.voidable === 'Y' && !full) {
         return res.status(409).json({ ok: false, status: 'error', message: 'This charge hasn\'t settled yet, so CardPointe only allows a FULL void today. Either void the full amount and re-ring the sale, or do the partial refund tomorrow after the nightly batch.' });
       } else {
         return res.status(409).json({ ok: false, status: 'error', message: `CardPointe says this charge can't be voided or refunded right now (status: ${inq.setlstat || 'unknown'}).` });
       }
       const approved = resp.respstat === 'A';
+      // What actually went back to the card. A void response reports 0.00, so use what we asked for;
+      // a refund response reports the refunded total (including any surcharge CardPointe returned).
+      const askedCents = full ? origCents : reqCents;
+      let backCents = askedCents;
+      if (kind === 'refund') { const rc = parseAmountCents(resp.amount, null); if (rc && rc > 0) backCents = rc; }
+      const feeBack = resp.fee_amount != null && resp.fee_amount !== '' ? Math.abs(toCents(resp.fee_amount) || 0) : null;
       await insertTx({
         kind, status: approved ? 'approved' : 'declined', mode: c.mode, retref: resp.retref, parent_retref: retref,
-        amount_cents: reqCents || origCents, cashier: b.cashier, authcode: resp.authcode,
-        respcode: resp.respcode, resptext: resp.resptext, raw: resp,
+        amount_cents: backCents, cashier: b.cashier, authcode: resp.authcode,
+        respcode: resp.respcode, resptext: resp.resptext, raw: resp, merchid: mid, fee_cents: feeBack,
       });
       res.json({
-        ok: approved, status: approved ? 'approved' : 'declined', kind, retref: resp.retref || '',
+        ok: approved, status: approved ? 'approved' : 'declined', kind, retref: resp.retref || '', merchid: mid,
+        amount: backCents ? Number(dollars(backCents)) : null, surcharge: feeBack != null ? Number(dollars(feeBack)) : null,
         resptext: resp.resptext || '', message: approved ? '' : `${kind === 'void' ? 'Void' : 'Refund'} declined: ${resp.resptext || 'unknown reason'}`,
       });
     } catch (e) {
@@ -498,7 +582,7 @@ module.exports = function mountCardPointe(app, pool) {
     const c = await getConfig();
     if (c.mode === 'demo') return res.json({ ok: true, demo: true });
     if (!c.gatewayReady) return res.status(400).json({ ok: false, message: 'Gateway credentials not set.' });
-    try { res.json({ ok: true, result: sanitize(await gwInquire(c, req.params.retref)) }); }
+    try { res.json({ ok: true, result: sanitize((await findSale(c, req.params.retref, String(req.query.merchid || ''))).inq) }); }
     catch (e) { res.status(502).json({ ok: false, message: e.message }); }
   });
   router.get('/transactions', async (req, res) => {
@@ -506,7 +590,7 @@ module.exports = function mountCardPointe(app, pool) {
     const limit = Math.min(parseInt(req.query.limit, 10) || 100, 1000);
     const r = await pool.query(
       `SELECT id, created_at, kind, status, mode, orderid, retref, parent_retref, hsn, register, cashier,
-              amount_cents, authcode, account, respcode, resptext
+              amount_cents, fee_cents, merchid, authcode, account, respcode, resptext
        FROM cp_transactions ORDER BY id DESC LIMIT $1`, [limit]);
     res.json({ ok: true, transactions: r.rows });
   });

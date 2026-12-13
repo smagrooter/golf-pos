@@ -1028,6 +1028,18 @@ tr.unpaid-row{background:#FFF0F0}
       </div>
       <div style="display:flex;align-items:flex-end"><button class="btn bg-blue" onclick="saveCardPointeSettings()" style="width:100%">Save merchant settings</button></div>
     </div>
+    <div class="sec-lbl">Credit card surcharge</div>
+    <div class="fg fg3" style="margin-bottom:4px">
+      <div><label>Surcharge</label>
+        <select id="cp-surcharge">
+          <option value="off">Off — no surcharge</option>
+          <option value="on">On — credit cards pay the surcharge</option>
+        </select>
+      </div>
+      <div><label>Surcharge MID</label><input id="cp-surcharge-merchid" placeholder="from your welcome kit" autocomplete="off"></div>
+      <div><label>Surcharge rate % <span style="font-size:10px;color:#888">(shown to customers)</span></label><input id="cp-surcharge-rate" type="number" step="0.01" min="0" max="4" placeholder="3"></div>
+    </div>
+    <div style="font-size:11px;color:#666;margin-bottom:9px">While surcharging is on, card sales run on the Surcharge MID and CardPointe adds the surcharge to credit cards only (debit and prepaid cards are never surcharged). The actual rate is set on the MID by CardPointe, so the rate here must match it. Refunds always go back through the MID the sale ran on. Click <strong>Save merchant settings</strong> after changing these.</div>
     <hr class="div">
     <div class="sec-lbl">This register — saved on this computer only</div>
     <div class="fg fg3">
@@ -1265,6 +1277,7 @@ tr.unpaid-row{background:#FFF0F0}
       </div>
       <div style="font-size:12px;margin-top:7px;color:#444">Tip: <strong id="tip-display">$0.00</strong> &nbsp;&bull;&nbsp; Total: <strong id="tip-total-display">$0.00</strong></div>
     </div>
+    <div id="cp-surcharge-line" style="display:none;background:#FAEEDA;color:#633806;border-radius:8px;padding:7px 10px;font-size:12px;margin-bottom:8px"></div>
     <div id="cp-register-line" style="font-size:12px;color:#555;margin-bottom:10px"></div>
     <div style="display:flex;gap:7px">
       <button class="btn bg-green" onclick="cpStartCharge()" style="flex:1;padding:10px;font-size:14px">&#x1F4DF; Send to terminal</button>
@@ -4200,7 +4213,10 @@ async function cpLoadSettings(){
     return;
   }
   var c=r.config||{};
-  CP_CONFIG={site:c.site||'',terminalSite:c.terminalSite||'',merchid:c.merchid||'',mode:c.mode||'demo',ready:c.ready||{}};
+  CP_CONFIG={site:c.site||'',terminalSite:c.terminalSite||'',merchid:c.merchid||'',mode:c.mode||'demo',ready:c.ready||{},surcharge:!!c.surcharge,surchargeMerchid:c.surchargeMerchid||'',surchargeRate:parseFloat(c.surchargeRate)||3,saleMid:c.saleMid||c.merchid||''};
+  if($$('cp-surcharge'))$$('cp-surcharge').value=c.surcharge?'on':'off';
+  if($$('cp-surcharge-merchid'))$$('cp-surcharge-merchid').value=c.surchargeMerchid||'';
+  if($$('cp-surcharge-rate'))$$('cp-surcharge-rate').value=c.surchargeRate!=null?c.surchargeRate:'';
   if($$('cp-site'))$$('cp-site').value=c.site||'';
   if($$('cp-term-site'))$$('cp-term-site').value=c.terminalSite||'';
   if($$('cp-merchid'))$$('cp-merchid').value=c.merchid||'';
@@ -4209,7 +4225,7 @@ async function cpLoadSettings(){
   if($$('cp-user'))$$('cp-user').placeholder=ph(c.gatewayUserSet,'');
   if($$('cp-pass'))$$('cp-pass').placeholder=ph(c.gatewayPassSet,'');
   if($$('cp-term-key'))$$('cp-term-key').placeholder=ph(c.terminalKeySet,c.terminalKeyHint);
-  var lockMap={site:'cp-site',terminalSite:'cp-term-site',merchid:'cp-merchid',gatewayUser:'cp-user',gatewayPass:'cp-pass',terminalKey:'cp-term-key',mode:'cp-mode'};
+  var lockMap={site:'cp-site',terminalSite:'cp-term-site',merchid:'cp-merchid',gatewayUser:'cp-user',gatewayPass:'cp-pass',terminalKey:'cp-term-key',mode:'cp-mode',surcharge:'cp-surcharge',surchargeMerchid:'cp-surcharge-merchid',surchargeRate:'cp-surcharge-rate'};
   Object.keys(lockMap).forEach(function(k){var el=$$(lockMap[k]);if(!el)return;var locked=(c.envLocked||[]).indexOf(k)>=0;el.disabled=locked;el.title=locked?'Set by a Railway environment variable — change it there':'';});
   if(st){
     var modeLbl={demo:'DEMO (simulated — no real charges)',test:'UAT / Sandbox (test cards only)',live:'LIVE (real charges)'}[c.mode]||c.mode;
@@ -4220,11 +4236,16 @@ async function cpLoadSettings(){
     st.innerHTML='<strong>Mode: '+_cpEsc(modeLbl)+'</strong><br>'
       +'Gateway (refunds/voids): '+ok(c.ready&&c.ready.gateway)+' &nbsp;·&nbsp; Terminal API: '+ok(c.ready&&c.ready.terminal)
       +' &nbsp;·&nbsp; This register: '+(ws.hsn?_cpEsc((ws.register||'Unnamed')+' → '+ws.hsn):'<strong>no terminal assigned</strong>')
+      +'<br>Surcharge: '+(c.surcharge?('<strong>ON</strong> — '+_cpEsc(CP_CONFIG.surchargeRate)+'% on credit cards · card sales run on MID '+_cpEsc(c.saleMid||'')):'off'+(c.merchid?' · card sales run on MID '+_cpEsc(c.merchid):''))
       +(c.keyRequired?'':'<br>⚠ POS_API_KEY is not set on the server, so the payment endpoints are unprotected. Set it in Railway → Variables.');
   }
 }
 async function saveCardPointeSettings(){
-  var body={site:_cpVal('cp-site'),terminalSite:_cpVal('cp-term-site'),merchid:_cpVal('cp-merchid'),mode:($$('cp-mode')||{value:'demo'}).value};
+  var body={site:_cpVal('cp-site'),terminalSite:_cpVal('cp-term-site'),merchid:_cpVal('cp-merchid'),mode:($$('cp-mode')||{value:'demo'}).value,
+    surcharge:($$('cp-surcharge')||{value:'off'}).value,surchargeMerchid:_cpVal('cp-surcharge-merchid'),surchargeRate:_cpVal('cp-surcharge-rate')};
+  if(body.surcharge==='on'&&!body.surchargeMerchid){sMsg('cp-settings-msg','Enter the Surcharge MID before turning the surcharge on.','red');return;}
+  if(body.surcharge==='on'&&!CP_CONFIG.surcharge&&!confirm('Turn ON the credit card surcharge?\n\nCredit card sales will run on MID '+body.surchargeMerchid+' and customers will pay a '+(body.surchargeRate||'3')+'% surcharge. Debit cards are not surcharged.\n\nPost a surcharge notice at the counter before using this for real.'))return;
+  if(body.mode==='live'&&body.surcharge==='on'&&!confirm('LIVE mode with surcharge ON.\n\nOnly do this once CardPointe has confirmed the surcharge MID is set up for production.'))return;
   if(_cpVal('cp-user'))body.gatewayUser=_cpVal('cp-user');
   if(_cpVal('cp-pass'))body.gatewayPass=_cpVal('cp-pass');
   if(_cpVal('cp-term-key'))body.terminalKey=_cpVal('cp-term-key');
@@ -4259,8 +4280,8 @@ async function cpTestTerminal(){
 function cpTestCharge(){
   _cpOpen({amount:1.00,allowTip:false,label:'Test charge ($1.00)',onApproved:function(res){
     setTimeout(function(){
-      if(confirm('Test charge APPROVED.\nRef '+(res.retref||'-')+' · '+res.account+'\n\nVoid it now so the card is not charged?')){
-        cpReverseRaw(_cpTxnMeta(res),1.00).then(function(r){alert(r.ok&&r.status==='approved'?'Test charge voided.':'Void failed: '+(r.message||r.resptext||'unknown')+'\nRef '+res.retref);});
+      if(confirm('Test charge APPROVED.\nRef '+(res.retref||'-')+' · '+res.account+'\nCharged '+C(res.amountCharged)+(res.surcharge>0?' ($1.00 + '+C(res.surcharge)+' surcharge)':(res.surchargeWaived?' (debit — no surcharge)':''))+'\n\nVoid it now so the card is not charged?')){
+        cpReverseRaw(_cpTxnMeta(res),res.amountCharged).then(function(r){alert(r.ok&&r.status==='approved'?'Test charge voided.':'Void failed: '+(r.message||r.resptext||'unknown')+'\nRef '+res.retref);});
       }
     },400);
   }});
@@ -4289,6 +4310,8 @@ function _cpOpen(opts){
   _updateTipDisplay();
   var ws=cpWorkstation();
   var modeTxt={demo:'DEMO — simulated',test:'UAT / sandbox',live:'LIVE'}[CP_CONFIG.mode]||'mode not loaded';
+  var sc=$$('cp-surcharge-line');
+  if(sc){sc.style.display=CP_CONFIG.surcharge?'':'none';sc.innerHTML='&#x2139;&#xFE0F; A <strong>'+_cpEsc(CP_CONFIG.surchargeRate)+'% surcharge</strong> is added to <strong>credit</strong> cards (about '+C(_r2(_cpFlow.base*CP_CONFIG.surchargeRate/100))+' on this sale; no surcharge on debit cards). The terminal shows the customer the exact amount before they approve.';}
   $$('cp-register-line').innerHTML='📟 '+(ws.hsn?('<strong>'+_cpEsc(ws.register||'This register')+'</strong> · terminal '+_cpEsc(ws.hsn)):'<span style="color:#A32D2D">No terminal assigned to this register (Settings → CardPointe)</span>')+' · <span style="color:#888">'+modeTxt+'</span>';
   $$('cp-msg').innerHTML='';
   _cpStep('entry');
@@ -4347,13 +4370,18 @@ async function cpCancelTerminal(){
 }
 
 function _showApproved(r,total){
-  var res={retref:r.retref||'',authcode:r.authcode||'',account:r.account||'card',amountCharged:_r2(r.amount!=null?r.amount:total),orderid:r.orderid||'',mode:r.mode||CP_CONFIG.mode,standalone:!!r.standalone,keyed:!!(_cpFlow&&_cpFlow.keyed&&!r.standalone)};
+  var res={retref:r.retref||'',authcode:r.authcode||'',account:r.account||'card',amountCharged:_r2(r.amount!=null?r.amount:total),orderid:r.orderid||'',mode:r.mode||CP_CONFIG.mode,standalone:!!r.standalone,keyed:!!(_cpFlow&&_cpFlow.keyed&&!r.standalone),
+    surcharge:_r2(r.surcharge||0),surchargeWaived:!!r.surchargeWaived,merchid:r.merchid||''};
+  // Older server / missing field: anything charged above what we asked for is the surcharge
+  if(!res.surcharge&&!res.standalone&&res.amountCharged>total+0.004)res.surcharge=_r2(res.amountCharged-total);
   cpApproved=true;cpApprovedData=res;cpLastRetref=res.retref;
   _cpStep('result');
   var demoBadge=(res.mode==='demo'||res.mode==='demo-local')?' <span class="badge b-amber">DEMO</span>':'';
   $$('cp-result-box').innerHTML='<div style="font-size:36px;margin-bottom:8px">&#x2705;</div>'
     +'<div style="font-size:20px;font-weight:700;color:#27500A;margin-bottom:4px">Approved'+demoBadge+'</div>'
     +'<div style="font-size:13px;color:#444;margin-bottom:10px"><strong>'+C(res.amountCharged)+'</strong> charged to '+_cpEsc(res.account)+(res.keyed?' (keyed)':'')+'</div>'
+    +(res.surcharge>0?'<div style="font-size:12px;color:#633806;margin-bottom:10px">'+C(_r2(res.amountCharged-res.surcharge))+' + '+C(res.surcharge)+' credit card surcharge</div>'
+      :(res.surchargeWaived?'<div style="font-size:12px;color:#27500A;margin-bottom:10px">Debit card — no surcharge</div>':''))
     +'<div style="background:#EAF3DE;border-radius:8px;padding:9px;font-size:12px;text-align:left">'
     +'Auth code: <strong>'+_cpEsc(res.authcode||'N/A')+'</strong><br>Ref #: '+_cpEsc(res.retref||'N/A')+'</div>';
   var flow=_cpFlow;var finalizeOk=true;
@@ -4399,11 +4427,16 @@ function cpSimulateDemo(){
 // RECORDING SALES / REFUNDS
 // ------------------------------------------------------------
 function _cpTxnMeta(res){
-  return{retref:res.retref||'',authcode:res.authcode||'',account:res.account||'card',amount:_r2(res.amountCharged),orderid:res.orderid||'',mode:res.mode||'',standalone:!!res.standalone,keyed:!!res.keyed,reversed:0,ts:Date.now(),register:cpWorkstation().register||''};
+  return{retref:res.retref||'',authcode:res.authcode||'',account:res.account||'card',amount:_r2(res.amountCharged),surcharge:_r2(res.surcharge||0),merchid:res.merchid||'',orderid:res.orderid||'',mode:res.mode||'',standalone:!!res.standalone,keyed:!!res.keyed,reversed:0,ts:Date.now(),register:cpWorkstation().register||''};
+}
+// The surcharge becomes its own line on the sale (untaxed), so the sale total matches what the card paid
+function _cpSurchargeItem(amt){
+  return{cid:++cartId,productId:null,name:'Credit card surcharge'+(CP_CONFIG.surchargeRate?' ('+CP_CONFIG.surchargeRate+'%)':''),price:_r2(amt),qty:1,cat:'Card Surcharge',teeKey:null,memberId:null};
 }
 function _cpFinalizeCartSale(res){
   var tip=_cpFlow?_cpFlow.tip:0;
   if(tip>0)cart.push({cid:++cartId,productId:null,name:'Tip',price:tip,qty:1,cat:'Tip',teeKey:null,memberId:null});
+  if(res.surcharge>0)cart.push(_cpSurchargeItem(res.surcharge));
   setPosPayMethod('credit');
   var ca=$$('card-amount');if(ca)ca.value=res.amountCharged.toFixed(2);
   var chk=$$('print-receipt-chk'),wasChk=chk?chk.checked:false;if(chk)chk.checked=false;
@@ -4414,6 +4447,7 @@ function _cpFinalizeCartSale(res){
     var s=sales[sales.length-1];
     s.method=res.standalone?'card (standalone terminal)':(res.keyed?'card (CardPointe, keyed)':'card (CardPointe)');
     s.retref=res.retref||'';s.tip=tip;s.cardTxns=[_cpTxnMeta(res)];
+    if(res.surcharge>0)s.surcharge=res.surcharge;
     _cpLastSaleIdx=sales.length-1;
     updateStats();renderSalesLog();saveState();
     setPosPayMethod('cash');
@@ -4439,7 +4473,7 @@ function _cpSaleNotRecorded(txns){
 async function cpReverseRaw(t,amount){
   if(t.standalone)return{ok:true,status:'approved',kind:'manual',message:'Recorded in the POS only — refund it on the standalone terminal too.'};
   if(String(t.mode||'')==='demo-local')return{ok:true,status:'approved',kind:'void',message:'(local demo)'};
-  return cpApi('/reverse','POST',{retref:t.retref,amount:_r2(amount).toFixed(2),fullAmount:_r2(t.amount).toFixed(2),cashier:currentUser?currentUser.name:''});
+  return cpApi('/reverse','POST',{retref:t.retref,amount:_r2(amount).toFixed(2),fullAmount:_r2(t.amount).toFixed(2),merchid:t.merchid||'',cashier:currentUser?currentUser.name:''});
 }
 function _cpSaleTxns(s){
   if(!s)return[];
@@ -4455,11 +4489,15 @@ async function cpReverseTxnForSale(si,t,amt,label){
   var s=sales[si];
   var r=await cpReverseRaw(t,amt);
   if(!(r.ok&&r.status==='approved'))return{ok:false,message:r.message||r.resptext||'Unknown error'};
-  t.reversed=_r2((t.reversed||0)+amt);
+  // Record what CardPointe says actually went back to the card (can differ on surcharged sales)
+  var back=(r.amount!=null&&r.amount>0)?_r2(r.amount):amt;
+  var note=Math.abs(back-amt)>0.009?('CardPointe returned '+C(back)+' to the card (you asked for '+C(amt)+').'):'';
+  amt=back;
+  t.reversed=_r2(Math.min(t.amount,(t.reversed||0)+amt));
   var kind=r.kind==='void'?'VOID':'REFUND';
   sales.push({time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),items:'CARD '+kind+': '+(label||s.items),method:'card '+(r.kind||'refund')+(t.standalone?' (standalone)':' (CardPointe)'),total:-amt,cats:{Refund:-amt},ts:Date.now(),cashier:currentUser?currentUser.name:'Unknown',sessionId:_currentSessionId||'',retref:r.retref||'',parentRetref:t.retref});
   updateStats();renderSalesLog();updateDrawer();saveState();
-  return{ok:true,kind:kind,message:r.message||''};
+  return{ok:true,kind:kind,amount:amt,message:[r.message||'',note].filter(Boolean).join(' ')};
 }
 // Sales-log ↩ button
 async function cpReverseSale(idx){
@@ -4473,12 +4511,13 @@ async function cpReverseSale(idx){
     var n=parseInt(pick);if(!n||!txns[n-1])return;t=txns[n-1];
   }
   var left=_r2(t.amount-(t.reversed||0));
-  var amt=_r2(prompt('Amount to return to '+t.account+' (max '+C(left)+'):',left.toFixed(2)));
+  var scNote=t.surcharge>0?('\n\nThis card paid '+C(t.amount)+', including a '+C(t.surcharge)+' surcharge. For a partial return, include the surcharge on the returned items (item price + '+(CP_CONFIG.surchargeRate||3)+'%).'):'';
+  var amt=_r2(prompt('Amount to return to '+t.account+' (max '+C(left)+'):'+scNote,left.toFixed(2)));
   if(!(amt>0))return;
   if(amt>left+0.001){alert('The most you can return on this card is '+C(left)+'.');return;}
   if(!confirm('Return '+C(amt)+' to '+t.account+'?'))return;
   var r=await cpReverseTxnForSale(idx,t,amt);
-  alert(r.ok?((r.kind==='VOID'?'Voided ':'Refunded ')+C(amt)+' to '+t.account+(r.message?'\n'+r.message:'')):('Card refund failed: '+r.message));
+  alert(r.ok?((r.kind==='VOID'?'Voided ':'Refunded ')+C(r.amount!=null?r.amount:amt)+' to '+t.account+(r.message?'\n'+r.message:'')):('Card refund failed: '+r.message));
 }
 
 // ============================================================
@@ -5108,14 +5147,14 @@ runReport = function(){
     });
     var exemptSales = sA.filter(function(s){
       return s.total > 0 && (!s.cats || Object.keys(s.cats).every(function(k){
-        return ['Course Fees','Fees','Tournament','Membership','Gift Cert','Tip'].indexOf(k)>=0;
+        return ['Course Fees','Fees','Tournament','Membership','Gift Cert','Tip','Card Surcharge'].indexOf(k)>=0;
       }));
     });
     var allTaxable = sA.filter(function(s){return s.total>0;});
     var taxableRev = allTaxable.reduce(function(a,s){
       var itemTax = 0;
       if(s.cats) Object.entries(s.cats).forEach(function(e){
-        var exemptCats = ['Course Fees','Fees','Tournament','Membership','Gift Cert','Tip','Greens Fees','Range'];
+        var exemptCats = ['Course Fees','Fees','Tournament','Membership','Gift Cert','Tip','Greens Fees','Range','Card Surcharge'];
         if(exemptCats.indexOf(e[0])<0) itemTax += e[1];
       });
       return a + itemTax;
@@ -6188,6 +6227,7 @@ completeSale=function(){
       var idx=pending;
       _cpOpen({amount:splits[idx].amt,allowTip:false,label:'Split — card payment '+C(splits[idx].amt),onApproved:function(res){
         splits[idx].cpCharged=true;splits[idx].cpMeta=_cpTxnMeta(res);
+        if(res.surcharge>0){cart.push(_cpSurchargeItem(res.surcharge));splits[idx].amt=_r2(splits[idx].amt+res.surcharge);if(typeof renderSplits==='function')renderSplits();if(typeof calcCart==='function')calcCart();}
         setTimeout(function(){closeOv('ov-cardpointe');_cpFlow=null;completeSale();},1200);
       }});
       return;
@@ -6196,7 +6236,7 @@ completeSale=function(){
     var before=sales.length;
     _baseCompleteSaleCP();
     if(sales.length>before){
-      if(cardTx.length){var last=sales[sales.length-1];last.cardTxns=cardTx;last.retref=cardTx[0].retref;saveState();renderSalesLog();}
+      if(cardTx.length){var last=sales[sales.length-1];last.cardTxns=cardTx;last.retref=cardTx[0].retref;var scT=_r2(cardTx.reduce(function(a,t){return a+(t.surcharge||0);},0));if(scT>0)last.surcharge=scT;saveState();renderSalesLog();}
     }else if(cardTx.length){
       _cpSaleNotRecorded(cardTx);
     }
@@ -6268,6 +6308,8 @@ function cpRefundPick(){
   var cur=parseFloat($$('ref-amt').value);
   if(!cur||cur>left)$$('ref-amt').value=left.toFixed(2);
   if(!$$('ref-item').value.trim())$$('ref-item').value=s.items;
+  var lbl=$$('ref-max-lbl');
+  if(lbl&&t.surcharge>0)lbl.textContent='(max: '+C(left)+' — includes '+C(t.surcharge)+' card surcharge; for part of the sale add '+(CP_CONFIG.surchargeRate||3)+'% to the item price)';
 }
 var _baseProcessRefundCP=processRefund;
 processRefund=function(){
@@ -6283,7 +6325,7 @@ processRefund=function(){
   var label=$$('ref-item').value.trim();
   sMsg('ref-msg','Sending refund to CardPointe…','blue');
   cpReverseTxnForSale(si,t,amt,label).then(function(r){
-    if(r.ok){closeOv('ov-refund');sMsg('sale-msg',(r.kind==='VOID'?'Card void ':'Card refund ')+C(amt)+' approved — '+t.account+(r.message?' · '+r.message:''),'green');}
+    if(r.ok){closeOv('ov-refund');sMsg('sale-msg',(r.kind==='VOID'?'Card void ':'Card refund ')+C(r.amount!=null?r.amount:amt)+' approved — '+t.account+(r.message?' · '+r.message:''),'green');}
     else sMsg('ref-msg','Card refund failed: '+_cpEsc(r.message),'red');
   });
 };
